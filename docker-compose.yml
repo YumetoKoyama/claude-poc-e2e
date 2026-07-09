@@ -1,0 +1,183 @@
+# ローカル Docker E2E 環境
+#
+# ビルドコンテキストは claude-poc-e2e/docker/（Dockerfile の置き場所）。
+# 各ソースリポジトリは additional_contexts で参照し、
+# .dockerignore を claude-poc-e2e/docker/ に集約する（ワークスペースルート不要）。
+#
+# アプリ起動:     cd claude-poc-e2e && docker compose up --build
+# E2E テスト実行: docker compose run --rm e2e
+# 停止:           docker compose down
+# DB 含め完全削除: docker compose down -v
+#
+# Playwright は e2e コンテナ内で実行し以下のコンテナ名で接続する。
+#   フロントエンド: http://frontend:3000
+#   バックエンド:   http://backend  (コンテナ内ポート 80。AWS/ALB と一致させる)
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: poc-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-logistics_matching}
+      POSTGRES_USER: ${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app} -d ${POSTGRES_DB:-logistics_matching}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - app-network
+
+  backend:
+    build:
+      # コンテキスト = claude-poc-e2e/docker/（.dockerignore もここに置く）
+      context: ./docker
+      dockerfile: backend.Dockerfile
+      # ソースリポジトリを named context として渡す
+      additional_contexts:
+        backend_src: ../claude-poc-backend
+        docs_src: ../claude-poc-docs
+    container_name: poc-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-logistics_matching}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-app}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      # E2E 実行ごとにクリーンな DB 状態を保つため create-drop を使用
+      SPRING_JPA_HIBERNATE_DDL_AUTO: ${SPRING_JPA_DDL_AUTO:-create-drop}
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILE:-local}
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRATION_MS: ${JWT_EXPIRATION_MS:-86400000}
+      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-http://localhost:3000}
+      # SES / AWS: .env.local に実値があればそちらを使い、なければダミー値で起動する
+      # （E2E 環境ではメール送信は発生しないため、Bean 初期化さえ通れば十分）
+      SES_FROM_ADDRESS: ${SES_FROM_ADDRESS:-noreply@example.com}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-dummy}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-dummy}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-ap-northeast-1}
+    ports:
+      # ホスト 8080 → コンテナ 80（アプリは AWS/ALB に合わせて 80 で待ち受ける）
+      - "8080:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    networks:
+      - app-network
+
+  frontend:
+    build:
+      # コンテキスト = claude-poc-e2e/docker/（.dockerignore もここに置く）
+      context: ./docker
+      dockerfile: frontend.Dockerfile
+      # ソースリポジトリを named context として渡す
+      additional_contexts:
+        frontend_src: ../claude-poc-frontend
+    container_name: poc-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      # サーバーサイド（Route Handlers）からバックエンドへの接続先
+      BACKEND_API_URL: http://backend
+      # クライアントサイドからバックエンドを直接叩く場合のベース URL
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8080}
+    ports:
+      - "3000:3000"
+    healthcheck:
+      # localhost は alpine で IPv6(::1) に解決されるが、Next standalone は
+      # 0.0.0.0(IPv4) のみで Listen するため 127.0.0.1 を明示する
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - app-network
+
+  e2e:
+    # profiles: ["e2e"] により通常の up では起動しない
+    #
+    # エージェント駆動 E2E:
+    #   @playwright/cli はテストランナーではなく「1 コマンド = 1 操作」の
+    #   ステートフルなブラウザドライバ。spec ファイルを一括実行する機能は無い。
+    #   そのためコンテナは常駐させ（CMD: sleep infinity）、エージェント
+    #   （Claude Code）が exec でコマンドを逐次発行してブラウザを操作する。
+    #   ブラウザのセッションはコンテナが生きている間 exec 間で共有される。
+    #
+    #   entrypoint が socat で localhost:3000→frontend:3000 /
+    #   localhost:8080→backend:80 を張るため、ブラウザは常に
+    #   http://localhost:3000 を開く（origin を ALLOWED_ORIGIN と一致させ、
+    #   埋め込み済み NEXT_PUBLIC_API_BASE_URL=http://localhost:8080 も到達可能にする）。
+    #
+    # 起動:     docker compose --env-file .env.local --profile e2e up -d e2e
+    # 一括実行: docker compose --env-file .env.local exec e2e sh /e2e/run-e2e.sh
+    # 個別操作: docker compose --env-file .env.local exec e2e npx playwright-cli goto http://localhost:3000
+    # 停止:     docker compose --env-file .env.local --profile e2e down
+    profiles: ["e2e"]
+    build:
+      context: ./docker
+      dockerfile: e2e.Dockerfile
+      additional_contexts:
+        e2e_src: ./e2e
+    working_dir: /e2e
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    environment:
+      # ブラウザは localhost 経由で開く（entrypoint の socat プロキシで解決）
+      BASE_URL: http://localhost:3000
+      BACKEND_URL: http://localhost:8080
+      # システム Chromium を使う（ブラウザの DL は Dockerfile でスキップ済み）
+      # 接続設定の正典は e2e/.playwright/cli.config.json（playwright-cli が既定で読む）
+    volumes:
+      # スクリーンショット・スナップショット・結果ファイルをホスト側に残す
+      - ./e2e/playwright-results:/e2e/playwright-results
+    # 常駐させ、exec でコマンドを受け付ける（entrypoint が socat 起動後に実行）
+    command: ["sleep", "infinity"]
+    networks:
+      - app-network
+
+  # バッチ物理削除ジョブ実行サービス（バッチ削除疎通テスト用）
+  #
+  # 起動すると physicalDeleteJob が即時実行されて終了する。
+  # postgres + backend が healthy になってから run-batch-delete-test.sh が呼ぶ想定。
+  # spring.batch.job.enabled=true で起動と同時にジョブ実行。
+  #
+  # 実行: docker compose --env-file .env.local --profile batch-test \
+  #         run --rm batch
+  batch:
+    profiles: ["batch-test"]
+    build:
+      context: ./docker
+      dockerfile: batch.run.Dockerfile
+      additional_contexts:
+        batch_src: ../claude-poc-batch
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-logistics_matching}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-app}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+    networks:
+      - app-network
+
+volumes:
+  postgres-data:
+
+networks:
+  app-network:
+    driver: bridge

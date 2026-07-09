@@ -1,0 +1,51 @@
+# =============================================================
+# AWS 環境向け E2E 実行（ローカルの postgres / backend / frontend は不要）
+#
+# 既存の run-e2e.sh をそのまま使い、接続先だけを BASE_URL / BACKEND_URL で
+# AWS の ALB に向ける。ブラウザは ALB の URL を直接開くため、ローカル用の
+# socat プロキシ（e2e/docker-entrypoint.sh）は使わず entrypoint を上書きする。
+#
+# ALB のルーティング:
+#   /api/*  -> バックエンド（Spring Boot）
+#   それ以外 -> フロントエンド（Next.js）
+# そのため BASE_URL（フロント）と BACKEND_URL（/api を付与して叩く）は
+# どちらも ALB のルート URL を指定する（同一オリジンなので CORS も発生しない）。
+#
+# 注意:
+#   - 本実行は AWS dev 環境に実データ（アカウント・案件・応募・評価）を作成する。
+#   - バックエンドのヘルス（/health）は ALB 公開ルートに無いため E2E-002 は
+#     FAIL になり得る（環境差。バックエンド疎通は API トラックのログインで担保）。
+#
+# 事前準備:
+#   env.aws.example をコピーして .env.aws を作成し、Terraform 出力の ALB DNS 名を設定する。
+#     Windows: copy env.aws.example .env.aws
+#     Mac/Linux: cp env.aws.example .env.aws
+#
+# 実行:
+#   docker compose -f docker-compose.aws.yml --env-file .env.aws up -d --build
+#   MSYS_NO_PATHCONV=1 docker compose -f docker-compose.aws.yml --env-file .env.aws exec e2e-aws sh /e2e/run-e2e.sh
+#   docker compose -f docker-compose.aws.yml --env-file .env.aws down
+# =============================================================
+
+services:
+  e2e-aws:
+    build:
+      context: ./docker
+      dockerfile: e2e.Dockerfile
+      additional_contexts:
+        e2e_src: ./e2e
+    container_name: poc-e2e-aws
+    working_dir: /e2e
+    environment:
+      # フロントエンド（ブラウザが開く URL）
+      # .env.aws に E2E_BASE_URL を設定すること（Terraform 出力の ALB DNS 名）
+      BASE_URL: ${E2E_BASE_URL:?E2E_BASE_URL が未設定です。env.aws.example から .env.aws を作成し ALB の DNS 名を設定してください}
+      # バックエンド（run-e2e.sh が /api/... を付与して叩く）。ALB 同一オリジン。
+      # .env.aws に E2E_BACKEND_URL を設定すること（BASE_URL と同じ ALB の URL）
+      BACKEND_URL: ${E2E_BACKEND_URL:?E2E_BACKEND_URL が未設定です。env.aws.example から .env.aws を作成し ALB の DNS 名を設定してください}
+    # AWS へインターネット経由で直接接続するため socat プロキシは不要。
+    # ローカル用 entrypoint（docker-entrypoint.sh）を上書きして常駐のみ行う。
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      # AWS 実行結果はローカル実行（playwright-results/）と分けて保存する
+      - ./e2e/playwright-results-aws:/e2e/playwright-results

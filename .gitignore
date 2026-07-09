@@ -1,0 +1,18 @@
+*.local.*
+
+# 環境変数ファイル（env.example は追跡対象）
+.env
+.env.*
+
+# E2E テスト成果物
+e2e/node_modules/
+e2e/playwright-report/
+e2e/test-results/
+e2e/playwright-results/
+e2e/playwright-results-aws/
+e2e/batch-test-results/
+e2e/e2e-results/
+
+# OS / エディタ
+.DS_Store
+Thumbs.db
